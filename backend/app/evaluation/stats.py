@@ -4,10 +4,10 @@ The thesis claim is not "multi-agent looks better"; it is "multi-agent detects
 significantly more faults than the baseline." That requires a paired significance
 test. We use the **Wilcoxon signed-rank test** (non-parametric, paired by
 benchmark item — appropriate for bounded mutation scores over a small sample)
-with a normal approximation (tie- and continuity-corrected) computed from
-``math.erf``, plus paired effect sizes (Cohen's dz, rank-biserial). No scipy /
-numpy — deliberately, to stay robust on this Python 3.14 venv; an optional
-``scipy`` path can be added later for exact small-n p-values.
+with an exact p-value for small samples (the full sign-flip distribution of
+W+, ties included) and a tie- and continuity-corrected normal approximation
+above that, plus paired effect sizes (Cohen's dz, rank-biserial). No scipy /
+numpy — deliberately, to stay robust on this Python 3.14 venv.
 """
 from __future__ import annotations
 
@@ -70,13 +70,38 @@ def _ranks(values: list[float]) -> list[float]:
     return ranks
 
 
+# Up to this many non-zero pairs the p-value is exact; the benchmark has 16.
+EXACT_MAX_N = 25
+
+
+def _exact_wilcoxon_p(ranks: list[float], w_plus: float) -> float:
+    """Exact two-sided p-value of W+ under H0, where each rank's sign is +/-
+    with probability 1/2. Counts the W+ distribution over all 2^n sign flips
+    with a dynamic programme on doubled ranks (mid-ranks of ties are halves),
+    so ties are handled exactly rather than approximated."""
+    doubled = [int(round(2 * r)) for r in ranks]
+    total = sum(doubled)
+    counts = [0] * (total + 1)
+    counts[0] = 1
+    for r in doubled:
+        for s in range(total, r - 1, -1):
+            counts[s] += counts[s - r]
+    n_flips = 2 ** len(doubled)
+    w = int(round(2 * w_plus))
+    lower = sum(counts[: w + 1]) / n_flips
+    upper = sum(counts[w:]) / n_flips
+    return min(1.0, 2.0 * min(lower, upper))
+
+
 def wilcoxon_signed_rank(x: list[float], y: list[float]) -> dict[str, Any]:
-    """Paired Wilcoxon signed-rank test, two-sided, normal approximation.
+    """Paired Wilcoxon signed-rank test, two-sided.
 
     ``x`` and ``y`` are paired samples (x[i], y[i] the same benchmark item under
-    two conditions). Returns the W+ statistic, z, two-sided p-value, and the
-    number of non-zero pairs the test is based on. All-zero differences (the two
-    conditions tied on every item) yield p=1.0."""
+    two conditions). Returns the W+ statistic, z, two-sided p-value, the method
+    used for it ("exact" up to ``EXACT_MAX_N`` non-zero pairs, else "normal"),
+    and the number of non-zero pairs the test is based on. All-zero differences
+    (the two conditions tied on every item) yield p=1.0. The normal-approximation
+    p-value is always returned too (``p_value_normal``) for comparison."""
     diffs = [a - b for a, b in zip(x, y)]
     nonzero = [d for d in diffs if d != 0.0]
     n = len(nonzero)
@@ -103,13 +128,16 @@ def wilcoxon_signed_rank(x: list[float], y: list[float]) -> dict[str, Any]:
     num = w_plus - mean_w
     num -= math.copysign(0.5, num) if num != 0 else 0.0
     z = num / math.sqrt(var_w)
-    p = 2.0 * (1.0 - _phi(abs(z)))
-    p = max(0.0, min(1.0, p))
+    p_normal = max(0.0, min(1.0, 2.0 * (1.0 - _phi(abs(z)))))
+    exact = n <= EXACT_MAX_N
+    p = _exact_wilcoxon_p(ranks, w_plus) if exact else p_normal
     return {
         "statistic": round(w_plus, 4),
         "w_minus": round(w_minus, 4),
         "z": round(z, 4),
         "p_value": round(p, 5),
+        "p_value_normal": round(p_normal, 5),
+        "method": "exact" if exact else "normal",
         "n": n,
     }
 

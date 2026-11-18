@@ -49,14 +49,41 @@ from app.workflow.engine import DefaultWorkflowEngine
 
 
 def test_wilcoxon_all_positive_small_sample():
-    """Differences [1, 2, 3]: ranks [1, 2, 3], W+=6, mean=3, var=3.5,
-    z=(6-3-0.5)/sqrt(3.5)=1.3363, p=2*(1-Phi(z))~=0.1814. Verifiable by hand."""
+    """Differences [1, 2, 3]: ranks [1, 2, 3], W+=6. Exact: W+=6 is the single
+    most extreme of 2^3 sign flips, so p = 2 * 1/8 = 0.25. Normal approximation:
+    z=(6-3-0.5)/sqrt(3.5)=1.3363, p~=0.1814. Both verifiable by hand."""
     x, y = [11, 12, 13], [10, 10, 10]  # diffs 1, 2, 3
     res = wilcoxon_signed_rank(x, y)
     assert res["statistic"] == 6.0
     assert res["n"] == 3
+    assert res["method"] == "exact"
+    assert res["p_value"] == pytest.approx(0.25)
     assert res["z"] == pytest.approx(1.3363, abs=1e-3)
-    assert res["p_value"] == pytest.approx(0.1814, abs=1e-3)
+    assert res["p_value_normal"] == pytest.approx(0.1814, abs=1e-3)
+
+
+def test_wilcoxon_exact_matches_known_table_value():
+    """n=10, no ties, W+=8 (W-=47): exact two-sided p = 2 * 25/1024 ~= 0.0488,
+    the textbook value (scipy.stats.wilcoxon gives 0.048828125)."""
+    diffs = [-1, 2, -3, -4, -5, 6, -7, -8, -9, -10]
+    res = wilcoxon_signed_rank(diffs, [0] * 10)
+    assert res["statistic"] == 8.0
+    assert res["p_value"] == pytest.approx(0.048828125, abs=1e-5)
+
+
+def test_wilcoxon_exact_handles_ties():
+    """Ten equal differences share mid-rank 5.5; all positive is 1 of 1024
+    sign patterns at the extreme, so the exact two-sided p = 2/1024."""
+    res = wilcoxon_signed_rank([0.9] * 10, [0.4] * 10)
+    assert res["method"] == "exact"
+    assert res["p_value"] == pytest.approx(2 / 1024, abs=1e-5)
+
+
+def test_wilcoxon_uses_normal_above_exact_limit():
+    x = [float(i + 1) for i in range(30)]
+    res = wilcoxon_signed_rank(x, [0.0] * 30)
+    assert res["method"] == "normal"
+    assert res["p_value"] == res["p_value_normal"]
 
 
 def test_wilcoxon_identical_samples_p_is_one():
