@@ -124,6 +124,21 @@ def _dev_mock_responder(messages, system) -> str:
     raw = " ".join(m.content for m in messages)
     text = raw.lower()
 
+    # --- Input materializer (fault-detection harness): emit two argument
+    # tuples with plain per-type values. The prompt carries only parameter names
+    # and types, never real inputs, so the stub cannot see the canonical ones. ---
+    if system and "test-input materializer" in system.lower():
+        types = re.findall(r"^\s*-\s*\w+:\s*(\w+)", raw, flags=re.MULTILINE)
+        if not types:
+            m = re.search(r"\((\d+) positional argument", raw)
+            types = ["int"] * (int(m.group(1)) if m else 1)
+        samples = {
+            "int": (5, 10), "float": (2.0, 50.0), "bool": (False, True),
+            "str": ("user@example.com", "Secret123"),
+        }
+        rows = [[samples.get(t, (1, 2))[k] for t in types] for k in (0, 1)]
+        return json.dumps(rows)
+
     # --- Orchestrator planner: pick the first legal candidate action. Matched
     # first so its prompt never falls through to a specialist branch. ---
     if "you are the orchestrator" in text:

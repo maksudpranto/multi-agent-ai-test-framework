@@ -523,6 +523,28 @@ class DefaultWorkflowEngine(WorkflowEngine):
             if c.id not in superseded and c.status != TestCaseStatus.rejected
         ]
 
+    def _suite_evidence(
+        self, oracle: dict[str, Any], payload: list[dict], config: RunConfig
+    ) -> str:
+        """The reference's true behaviour on the inputs the suite itself
+        describes, harvested with the same materializer the scorer uses."""
+        from app.evaluation.harness import materialize_inputs, reference_behavior_table
+
+        inputs, materialized = materialize_inputs(
+            self.llm,
+            signature=oracle.get("signature") or oracle.get("entrypoint", ""),
+            params=oracle.get("params"),
+            canonical_inputs=[],
+            suite_cases=payload,
+            model=config.model,
+            arity=oracle.get("arity"),
+        )
+        if not materialized:
+            return ""
+        return reference_behavior_table(
+            oracle.get("reference_code", ""), oracle.get("entrypoint", ""), inputs
+        )
+
     @staticmethod
     def _tc_payload(cases: list[TestCase]) -> list[dict]:
         return [
@@ -610,30 +632,19 @@ class DefaultWorkflowEngine(WorkflowEngine):
         turn is persisted as a DebateTurn so the transcript is auditable.
 
         Execution-grounded mode (``config.execution_grounded`` + an ``oracle`` of
-        {reference_code, entrypoint, canonical_inputs}): the reviewer is also
-        shown the reference's TRUE behaviour on the benchmark inputs, so its
-        findings are anchored in real execution rather than the model's guess.
-        The oracle is the intended behaviour, never a mutant — nothing leaks.
+        {reference_code, entrypoint, signature, params}): each round the
+        reviewer is also shown the reference's TRUE behaviour on the inputs the
+        CURRENT suite describes, so its findings are anchored in real execution
+        rather than the model's guess. It never sees a mutant, and never sees the
+        benchmark's canonical inputs (those are built to kill every mutant, so
+        showing them would leak the answer).
         """
         rounds_used = 0
         consensus_reached = False
         revisions_made = 0
         total_findings = 0
 
-        # Build the execution evidence once (the reference's behaviour doesn't
-        # change between rounds) and pick the grounded reviewer prompt.
-        evidence = ""
-        reviewer_version = None
-        if config.execution_grounded and oracle:
-            from app.evaluation.harness import reference_behavior_table
-
-            evidence = reference_behavior_table(
-                oracle.get("reference_code", ""),
-                oracle.get("entrypoint", ""),
-                oracle.get("canonical_inputs") or [],
-            )
-            if evidence:
-                reviewer_version = "grounded_v1"
+        grounded = bool(config.execution_grounded and oracle)
 
         for round_no in range(1, config.max_debate_rounds + 1):
             rounds_used = round_no
@@ -641,6 +652,11 @@ class DefaultWorkflowEngine(WorkflowEngine):
             if not current:
                 break
             payload = self._tc_payload(current)
+
+            # Evidence is rebuilt every round: the suite changes between rounds,
+            # and the evidence must come from the suite's own inputs.
+            evidence = self._suite_evidence(oracle, payload, config) if grounded else ""
+            reviewer_version = "grounded_v2" if evidence else None
 
             # --- Reviewer turn ---
             _, review_result = self._run_agent_logged(

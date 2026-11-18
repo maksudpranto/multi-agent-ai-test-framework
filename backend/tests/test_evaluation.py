@@ -21,8 +21,11 @@ from app.evaluation import metrics as M
 from app.evaluation.runner import ExperimentRunner
 from app.evaluation.stats import (
     aggregate_experiment,
+    bootstrap_ci_mean,
+    bootstrap_ci_paired_delta,
     cohens_dz,
     describe,
+    holm_bonferroni,
     rank_biserial,
     wilcoxon_signed_rank,
 )
@@ -84,6 +87,47 @@ def test_describe_basic():
     assert d["median"] == 2.5
     assert d["min"] == 1.0 and d["max"] == 4.0
     assert d["std"] == pytest.approx(math.sqrt(5.0 / 3.0), abs=1e-4)
+
+
+def test_bootstrap_ci_brackets_mean_and_is_reproducible():
+    values = [0.5, 0.75, 1.0, 0.25, 0.6, 0.9, 0.8, 0.4]
+    ci = bootstrap_ci_mean(values)
+    assert ci is not None
+    # The interval brackets the point estimate and sits within the data range.
+    assert ci["low"] <= ci["point"] <= ci["high"]
+    assert ci["low"] >= min(values) and ci["high"] <= max(values)
+    # Seeded -> identical on a re-run (reproducible CI for the write-up).
+    assert bootstrap_ci_mean(values) == ci
+
+
+def test_bootstrap_ci_needs_two_points():
+    assert bootstrap_ci_mean([0.5]) is None
+
+
+def test_bootstrap_paired_delta_positive_when_condition_beats_baseline():
+    cond = [1.0, 0.9, 1.0, 0.8, 1.0]
+    base = [0.5, 0.4, 0.6, 0.5, 0.7]
+    ci = bootstrap_ci_paired_delta(cond, base)
+    assert ci is not None
+    assert ci["low"] > 0.0  # improvement CI clears zero
+
+
+def test_holm_bonferroni_orders_and_caps():
+    # Smallest p gets the largest multiplier (m); adjusted p's stay <= 1 and
+    # preserve the input ordering position.
+    adj = holm_bonferroni([0.01, 0.04, 0.03])
+    assert adj[0] == pytest.approx(0.03, abs=1e-9)   # 0.01 * 3
+    assert all(0.0 <= p <= 1.0 for p in adj)
+    # A single comparison is unchanged (multiplier 1).
+    assert holm_bonferroni([0.02]) == [0.02]
+    assert holm_bonferroni([]) == []
+
+
+def test_holm_bonferroni_is_monotone_nondecreasing_by_rank():
+    adj = holm_bonferroni([0.001, 0.5, 0.5, 0.9])
+    ordered = sorted(adj)
+    # Step-down enforces non-decreasing adjusted p's along the sorted order.
+    assert ordered == sorted(ordered)
 
 
 # --- Runner end-to-end on the mock provider ---------------------------------

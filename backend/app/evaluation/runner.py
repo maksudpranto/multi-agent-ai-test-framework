@@ -147,13 +147,18 @@ class ExperimentRunner:
                 )
             else:
                 # Execution-grounded arms get the reference oracle so the reviewer
-                # can see the true behaviour of the inputs. The seeded mutants are
-                # never passed in — only the correct reference — so nothing leaks.
+                # can see the true behaviour of the suite's own inputs. Neither the
+                # seeded mutants nor the mutant-killing canonical inputs are passed
+                # in — only the correct reference — so nothing leaks.
                 oracle = (
                     {
                         "reference_code": item.reference_code,
                         "entrypoint": item.entrypoint,
-                        "canonical_inputs": item.canonical_inputs,
+                        "signature": item.signature,
+                        "params": item.params,
+                        # Argument count only — never the input values.
+                        "arity": len(item.params or [])
+                        or len((item.canonical_inputs or [[]])[0]),
                     }
                     if cfg.execution_grounded
                     else None

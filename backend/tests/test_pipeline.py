@@ -367,23 +367,39 @@ def test_debate_records_reviewer_findings_in_transcript(db):
 
 
 def test_execution_grounded_debate_uses_reference_and_grounded_prompt(db):
-    """The grounded arm builds a ground-truth behaviour table from the reference
-    and runs the reviewer with the execution-grounded prompt (never a mutant)."""
+    """The grounded arm shows the reviewer the reference's true behaviour on the
+    inputs the CURRENT suite describes (never the canonical inputs, never a
+    mutant) and runs it with the execution-grounded prompt."""
     from app.evaluation.harness import reference_behavior_table
 
     engine, run, story, criteria, cfg = _run_multi_agent_through_generation(db)
 
-    oracle = {
-        "reference_code": "def is_even(n):\n    return n % 2 == 0\n",
-        "entrypoint": "is_even",
-        "canonical_inputs": [[2], [3], [0]],
-    }
     evidence = reference_behavior_table(
-        oracle["reference_code"], oracle["entrypoint"], oracle["canonical_inputs"]
+        "def is_even(n):\n    return n % 2 == 0\n", "is_even", [[2], [3], [0]]
     )
     assert "is_even(2) -> True" in evidence
     assert "is_even(3) -> False" in evidence
 
+    materializer_prompts: list[str] = []
+    reviewer_prompts: list[str] = []
+
+    def responder(messages, system):
+        joined = " ".join(m.content for m in messages)
+        if system and "test-input materializer" in system:
+            materializer_prompts.append(joined)
+            return "[[4], [7]]"
+        if "EXECUTION EVIDENCE" in joined:
+            reviewer_prompts.append(joined)
+        return _dev_mock_responder(messages, system)
+
+    engine.llm = LLMService(MockProvider(responder=responder))
+    oracle = {
+        "reference_code": "def is_even(n):\n    return n % 2 == 0\n",
+        "entrypoint": "is_even",
+        "signature": "is_even(n)",
+        "params": None,
+        "arity": 1,
+    }
     gcfg = RunConfig(model="mock-model", execution_grounded=True)
     summary = engine.run_debate(
         db, run, user_story=story.raw_text,
@@ -392,6 +408,12 @@ def test_execution_grounded_debate_uses_reference_and_grounded_prompt(db):
     )
     assert summary["rounds_used"] >= 1
 
+    # Evidence comes from the suite's own (harvested) inputs.
+    assert materializer_prompts
+    assert reviewer_prompts
+    assert "is_even(4) -> True" in reviewer_prompts[0]
+    assert "is_even(7) -> False" in reviewer_prompts[0]
+
     reviewer_execs = db.scalars(
         select(AgentExecution).where(
             AgentExecution.pipeline_run_id == run.id,
@@ -399,7 +421,7 @@ def test_execution_grounded_debate_uses_reference_and_grounded_prompt(db):
         )
     ).all()
     assert reviewer_execs
-    assert all(e.prompt_version == "grounded_v1" for e in reviewer_execs)
+    assert all(e.prompt_version == "grounded_v2" for e in reviewer_execs)
 
 
 def test_test_data_agent_fills_sample_data_for_one_case(db):

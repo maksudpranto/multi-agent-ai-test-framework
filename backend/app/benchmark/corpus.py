@@ -7,8 +7,9 @@ carries:
   - a natural-language `requirement` the pipeline generates tests from,
   - an `entrypoint` + `signature` the fault-detection harness calls,
   - a correct `reference` implementation that acts as the test ORACLE,
-  - `canonical_inputs`: deterministic fallback argument lists (comprehensive
-    enough to kill every mutant), and
+  - `canonical_inputs`: argument lists comprehensive enough to kill every
+    mutant. They prove each mutant is killable (see test_corpus_validity) and
+    are never shown to an agent or used to score a suite, and
   - four `mutants`: the reference with one deliberate, edge-targeted bug.
 
 Why model real features as small functions? Because the *business logic* of a
@@ -886,7 +887,7 @@ PROGRAMS: list[dict] = [
             return "invalid"."""
         ),
         "canonical_inputs": [
-            [90], [60], [82], [150], [-5], [75],
+            [90], [60], [82], [150], [-5], [75], [50],
         ],
         "reference": dedent(
             '''\
@@ -1066,6 +1067,7 @@ PROGRAMS: list[dict] = [
         ),
         "canonical_inputs": [
             [100, 2], [74, 2], [45, 1.5], [0, 2], [70, 1.75], [60, -1],
+            [40, 2], [130, 2],
         ],
         "reference": dedent(
             '''\

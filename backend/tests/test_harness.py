@@ -3,10 +3,12 @@
 The gate the whole thesis rests on: seeded bugs are *killed* by good inputs and
 *survive* weak ones, the sandbox records divergence correctly (wrong value,
 wrong type, raised exception, timeout), the suite-validity gate fires when the
-reference cannot run, and the materializer falls back to canonical inputs on
-unusable LLM output. Runs entirely on the deterministic corpus + mock provider
+reference cannot run, and the materializer never shows or substitutes the
+mutant-killing canonical inputs. Runs entirely on the deterministic corpus + mock provider
 — no API key, no network.
 """
+import json
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -161,9 +163,10 @@ def test_empty_suite_scores_zero_and_is_invalid():
 # --- Materializer ------------------------------------------------------------
 
 
-def test_materializer_falls_back_to_canonical_on_bad_output():
-    """The mock provider returns '{}' for the materializer prompt (no matching
-    branch), which is unusable -> fall back to canonical inputs."""
+def test_materializer_returns_nothing_on_bad_output():
+    """The mock provider returns '{}' for the materializer prompt, which is
+    unusable. The canonical inputs kill every mutant, so they must NOT be
+    substituted: the result is empty and the cell is later marked invalid."""
     prog = _prog("atm_withdrawal")
     llm = LLMService(MockProvider(response="{}"))
     inputs, materialized = materialize_inputs(
@@ -175,7 +178,45 @@ def test_materializer_falls_back_to_canonical_on_bad_output():
         model="mock",
     )
     assert materialized is False
-    assert inputs == prog["canonical_inputs"]
+    assert inputs == []
+
+
+def test_materializer_prompt_never_shows_canonical_inputs():
+    """The extraction prompt must not contain the mutant-killing canonical
+    inputs, or every condition would be handed the answer."""
+    prog = _prog("atm_withdrawal")
+    seen: list[str] = []
+
+    def responder(messages, system):
+        seen.append(" ".join(m.content for m in messages))
+        return "[[100, 50, 0, 500]]"
+
+    materialize_inputs(
+        LLMService(MockProvider(responder=responder)),
+        signature=prog["signature"],
+        params=prog["params"],
+        canonical_inputs=prog["canonical_inputs"],
+        suite_cases=[{"title": "x"}],
+        model="mock",
+    )
+    assert seen
+    assert json.dumps(prog["canonical_inputs"]) not in seen[0]
+    for row in prog["canonical_inputs"]:
+        assert json.dumps(row) not in seen[0]
+
+
+def test_failed_materialization_scores_as_invalid():
+    prog = _prog("atm_withdrawal")
+    result = score_suite(
+        reference_code=prog["reference"],
+        mutants=[{"key": m["key"], "code": m["code"]} for m in prog["mutants"]],
+        entrypoint=prog["entrypoint"],
+        inputs=[],
+        materialized=False,
+    )
+    assert not result.suite_valid
+    assert result.mutation_score == 0.0
+    assert result.materialized is False
 
 
 def test_materializer_accepts_wellformed_llm_inputs():
@@ -195,7 +236,7 @@ def test_materializer_accepts_wellformed_llm_inputs():
 
 def test_materializer_rejects_wrong_arity():
     """Two-arg tuples for a four-arg function are dropped; nothing usable
-    remains, so it falls back."""
+    remains, so nothing is returned."""
     prog = _prog("atm_withdrawal")
     llm = LLMService(MockProvider(response="[[1, 2], [3, 4]]"))
     inputs, materialized = materialize_inputs(
@@ -207,7 +248,7 @@ def test_materializer_rejects_wrong_arity():
         model="mock",
     )
     assert materialized is False
-    assert inputs == prog["canonical_inputs"]
+    assert inputs == []
 
 
 # --- Seeding -----------------------------------------------------------------
