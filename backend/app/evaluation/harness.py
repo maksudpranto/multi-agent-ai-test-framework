@@ -311,6 +311,10 @@ def score_suite(
 # Input materialization (suite -> concrete argument lists)
 # ---------------------------------------------------------------------------
 
+# Room for reasoning models (e.g. GPT-OSS), which spend part of the budget
+# thinking before they answer; a non-reasoning model simply stops early.
+MATERIALIZE_MAX_TOKENS = 4096
+
 _MATERIALIZE_SYS = (
     "You are a test-input materializer. You convert a natural-language test "
     "suite into concrete argument lists for a Python function. You do not judge "
@@ -413,7 +417,7 @@ def materialize_inputs(
         try:
             parsed, _resp = llm_service.complete_json(
                 prompt=prompt, model=model, system=_MATERIALIZE_SYS,
-                temperature=0.0, max_tokens=1024,
+                temperature=0.0, max_tokens=MATERIALIZE_MAX_TOKENS,
             )
         except Exception:  # noqa: BLE001 - bad JSON / provider error -> retry, then give up
             continue

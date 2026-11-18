@@ -122,9 +122,13 @@ class OpenAICompatibleProvider(LLMProvider):
                 time.sleep(wait)
                 continue
             break
-        # Remember what this model actually accepted, and capture the real
-        # remaining quota the provider reported for the usage panel.
-        _MODEL_TOKEN_CEILING[model] = attempt_tokens
+        # Remember a lower ceiling only when the tier actually rejected a larger
+        # budget (413). Recording every call's budget would let one small call
+        # (e.g. the 1024-token input extractor) cap every later call for the
+        # model — fatal for reasoning models, which spend the budget thinking.
+        if attempt_tokens < max_tokens:
+            _MODEL_TOKEN_CEILING[model] = attempt_tokens
+        # Capture the real remaining quota the provider reported for the usage panel.
         try:
             ratelimit.record(self.name, response.headers)
         except Exception:
