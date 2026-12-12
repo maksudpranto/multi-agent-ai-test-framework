@@ -14,8 +14,10 @@ const ms = (v) => `${Math.round((v ?? 0) / 100) / 10}s`;
 const METRICS = [
   { key: "mutation_score", label: "Bugs caught", fmt: pct01, better: "high",
     tip: "The share of the planted bugs this approach's tests actually caught — the headline result." },
+  { key: "ref_branch_coverage", label: "Code covered", fmt: (v) => `${Math.round(v ?? 0)}%`, better: "high",
+    tip: "The share of the correct program's branches the suite's inputs actually execute — measured by running them under coverage.py, not asserted by an agent." },
   { key: "coverage_pct", label: "Rules covered", fmt: (v) => `${Math.round(v ?? 0)}%`, better: "high",
-    tip: "The share of the requirement's rules that have at least one test." },
+    tip: "The share of the requirement's rules (acceptance criteria) that have at least one test traced to them." },
   { key: "quality_score", label: "Test quality", fmt: num2, better: "high",
     tip: "How clear, focused and well-linked the tests are (0–1), judged by the Quality agent." },
   { key: "n_test_cases", label: "Tests written", fmt: (v) => int0(v), better: "high",
@@ -34,7 +36,7 @@ const METRICS = [
 
 // Grouped for the metric table so related numbers sit together.
 const METRIC_GROUPS = [
-  { title: "How good are the tests?", keys: ["mutation_score", "coverage_pct", "quality_score", "duplicate_rate", "n_test_cases"] },
+  { title: "How good are the tests?", keys: ["mutation_score", "ref_branch_coverage", "coverage_pct", "quality_score", "duplicate_rate", "n_test_cases"] },
   { title: "What did it cost?", keys: ["rounds_to_consensus", "tokens_total", "faults_per_1k_tokens", "latency_ms_total"] },
 ];
 const METRIC_BY_KEY = Object.fromEntries(METRICS.map((m) => [m.key, m]));
@@ -457,14 +459,17 @@ export default function ExperimentResults() {
       ]);
     }
     rows.push([]);
-    rows.push(["Comparison vs baseline", "n pairs", "baseline mean", "condition mean", "delta", "% improvement", "p-value (Wilcoxon)", "Cohen's dz", "wins", "losses", "ties", "significant"]);
+    rows.push(["Comparison vs baseline", "n pairs", "baseline mean", "condition mean", "delta", "delta CI95 low", "delta CI95 high", "% improvement", "p-value (Wilcoxon)", "p-value (Holm)", "Cohen's dz", "rank-biserial", "wins", "losses", "ties", "significant (raw)", "significant (Holm)"]);
     for (const cmp of results.comparisons) {
       if (cmp.insufficient_data) continue;
       rows.push([
         cmp.condition_label || cmp.condition,
         cmp.n_pairs, cmp.baseline_mean, cmp.condition_mean, cmp.mean_delta,
-        cmp.pct_improvement, cmp.p_value, cmp.cohens_dz, cmp.wins, cmp.losses, cmp.ties,
+        cmp.delta_ci95?.low ?? "", cmp.delta_ci95?.high ?? "",
+        cmp.pct_improvement, cmp.p_value, cmp.p_value_holm ?? "", cmp.cohens_dz,
+        cmp.rank_biserial ?? "", cmp.wins, cmp.losses, cmp.ties,
         cmp.significant ? "yes" : "no",
+        cmp.significant_holm ? "yes" : "no",
       ]);
     }
     // Fault detection by bug type (killed/total and rate per condition).
@@ -682,15 +687,21 @@ function SignificanceCard({ cmp }) {
     ? `${cmp.pct_improvement > 0 ? "+" : ""}${cmp.pct_improvement}%`
     : "—";
   const n = cmp.n_pairs;
-  const verdict = cmp.significant ? "Likely real" : "Could be luck";
-  const plain = cmp.significant
-    ? "The gap is big and consistent enough that it's probably real — unlikely to be down to chance."
+  // Prefer the family-wise (Holm) corrected verdict when present — it accounts
+  // for testing several conditions against the same baseline.
+  const sig = cmp.significant_holm != null ? cmp.significant_holm : cmp.significant;
+  const verdict = sig ? "Likely real" : "Could be luck";
+  const plain = sig
+    ? "The gap is big and consistent enough that it's probably real — unlikely to be down to chance, even after accounting for the several comparisons."
     : "The gap is small enough that it could just be chance. Running more programs would show whether it holds up.";
+  const ci = cmp.delta_ci95;
+  const ciTxt = ci ? ` 95% CI on the gap: [${(ci.low * 100).toFixed(0)}%, ${(ci.high * 100).toFixed(0)}%] (bootstrap; straddling 0 means no clear effect).` : "";
+  const holmTxt = cmp.p_value_holm != null ? ` Holm-adjusted p = ${cmp.p_value_holm} (corrected for multiple comparisons).` : "";
   return (
-    <div className={`sig-card ${cmp.significant ? "sig" : ""}`}>
+    <div className={`sig-card ${sig ? "sig" : ""}`}>
       <div className="sig-head">
         <div className="sig-name">{name} <span className="sig-vs">vs Single AI</span></div>
-        <span className={`sig-verdict ${cmp.significant ? "good" : "weak"}`}>{verdict}</span>
+        <span className={`sig-verdict ${sig ? "good" : "weak"}`}>{verdict}</span>
       </div>
       <div className="sig-delta">{delta}<span className="sig-delta-cap">{better ? "more bugs caught" : "fewer bugs caught"}</span></div>
       <p className="sig-plain">{plain}</p>
@@ -701,7 +712,7 @@ function SignificanceCard({ cmp }) {
           {cmp.losses ? `, behind on ${cmp.losses}` : ""}
         </span>
         <span className="sig-ev-maths">
-          the maths <Info tip={`p-value = ${cmp.p_value} (how likely this gap is pure chance — below 0.05 means unlikely). Effect size (Cohen's dz) = ${cmp.cohens_dz ?? "—"} (how big the gap is relative to its variability). Test: Wilcoxon signed-rank, paired by program.`} />
+          the maths <Info tip={`p-value = ${cmp.p_value} (raw Wilcoxon signed-rank, paired by program).${holmTxt} Effect size (Cohen's dz) = ${cmp.cohens_dz ?? "—"} (gap relative to its variability).${ciTxt}`} />
         </span>
       </div>
     </div>

@@ -21,6 +21,7 @@ export function conditionColor(key, i = 0) {
 // Metric series colours for the normalised grouped chart — three greyscale steps.
 export const METRIC_COLOR = {
   mutation_score: "#18181b",
+  ref_branch_coverage: "#54585f",
   coverage_pct: "#6c707a",
   quality_score: "#adb0b7",
 };
