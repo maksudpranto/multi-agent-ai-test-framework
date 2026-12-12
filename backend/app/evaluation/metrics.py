@@ -15,7 +15,11 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.evaluation.harness import materialize_inputs, score_suite
+from app.evaluation.harness import (
+    materialize_inputs,
+    reference_coverage,
+    score_suite,
+)
 from app.models import (
     AgentExecution,
     BenchmarkItem,
@@ -32,7 +36,15 @@ from app.models import (
 MUTATION_SCORE = "mutation_score"
 SUITE_VALID = "suite_valid"
 N_TEST_CASES = "n_test_cases"
+# Requirement coverage: fraction of acceptance criteria traced to >=1 test case
+# (deterministic traceability, judged for adequacy by the Coverage agent). This
+# is *requirement* coverage, not structural code coverage — see REF_*_COVERAGE.
 COVERAGE_PCT = "coverage_pct"
+# Structural coverage: real, executed line/branch coverage of the reference
+# implementation over the suite's harvested inputs, measured with coverage.py.
+# This is the honest "how much of the logic does the suite exercise" number.
+REF_LINE_COVERAGE = "ref_line_coverage"
+REF_BRANCH_COVERAGE = "ref_branch_coverage"
 QUALITY_SCORE = "quality_score"
 DUPLICATE_RATE = "duplicate_rate"
 ROUNDS_TO_CONSENSUS = "rounds_to_consensus"
@@ -121,25 +133,37 @@ def _fault_detection(
         mutants=mutants,
         entrypoint=item.entrypoint,
         inputs=inputs,
+        materialized=materialized,
     )
+    # Real structural coverage of the reference over the harvested inputs — an
+    # executed number (coverage.py), reported alongside fault detection so a
+    # richer suite's higher coverage is visible, not merely asserted.
+    cov = reference_coverage(item.reference_code, item.entrypoint, result.inputs)
     detail = {
         "suite_valid": result.suite_valid,
         "materialized": materialized,
+        # A suite whose inputs could not be extracted is invalid (excluded from
+        # the statistics), never scored on substitute inputs.
+        "reason": None if materialized else "materialization_failed",
         "inputs": result.inputs,
         "n_usable_inputs": result.n_usable_inputs,
         "per_mutant": result.per_mutant,
         "by_fault_type": _by_fault_type(result.per_mutant),
+        "structural_coverage": cov,
     }
-    return (
-        {
-            MUTATION_SCORE: result.mutation_score,
-            SUITE_VALID: 1.0 if result.suite_valid else 0.0,
-            N_INPUTS: float(result.n_inputs),
-            MUTANTS_KILLED: float(result.killed),
-            MUTANTS_TOTAL: float(result.total),
-        },
-        detail,
-    )
+    metrics = {
+        MUTATION_SCORE: result.mutation_score,
+        SUITE_VALID: 1.0 if result.suite_valid else 0.0,
+        N_INPUTS: float(result.n_inputs),
+        MUTANTS_KILLED: float(result.killed),
+        MUTANTS_TOTAL: float(result.total),
+    }
+    if cov:
+        if cov.get("line_pct") is not None:
+            metrics[REF_LINE_COVERAGE] = float(cov["line_pct"])
+        if cov.get("branch_pct") is not None:
+            metrics[REF_BRANCH_COVERAGE] = float(cov["branch_pct"])
+    return (metrics, detail)
 
 
 def _by_fault_type(per_mutant: list[dict]) -> dict[str, dict[str, int]]:

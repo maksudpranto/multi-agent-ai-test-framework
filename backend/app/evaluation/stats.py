@@ -4,16 +4,22 @@ The thesis claim is not "multi-agent looks better"; it is "multi-agent detects
 significantly more faults than the baseline." That requires a paired significance
 test. We use the **Wilcoxon signed-rank test** (non-parametric, paired by
 benchmark item — appropriate for bounded mutation scores over a small sample)
-with a normal approximation (tie- and continuity-corrected) computed from
-``math.erf``, plus paired effect sizes (Cohen's dz, rank-biserial). No scipy /
-numpy — deliberately, to stay robust on this Python 3.14 venv; an optional
-``scipy`` path can be added later for exact small-n p-values.
+with an exact p-value for small samples (the full sign-flip distribution of
+W+, ties included) and a tie- and continuity-corrected normal approximation
+above that, plus paired effect sizes (Cohen's dz, rank-biserial). No scipy /
+numpy — deliberately, to stay robust on this Python 3.14 venv.
 """
 from __future__ import annotations
 
 import math
+import random
 from statistics import fmean, median, pstdev, stdev
 from typing import Any
+
+# Bootstrap resamples are seeded so every reported confidence interval is
+# reproducible — re-running the aggregation yields the identical CI.
+_BOOTSTRAP_ITERS = 5000
+_BOOTSTRAP_SEED = 20260829
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -64,13 +70,38 @@ def _ranks(values: list[float]) -> list[float]:
     return ranks
 
 
+# Up to this many non-zero pairs the p-value is exact; the benchmark has 16.
+EXACT_MAX_N = 25
+
+
+def _exact_wilcoxon_p(ranks: list[float], w_plus: float) -> float:
+    """Exact two-sided p-value of W+ under H0, where each rank's sign is +/-
+    with probability 1/2. Counts the W+ distribution over all 2^n sign flips
+    with a dynamic programme on doubled ranks (mid-ranks of ties are halves),
+    so ties are handled exactly rather than approximated."""
+    doubled = [int(round(2 * r)) for r in ranks]
+    total = sum(doubled)
+    counts = [0] * (total + 1)
+    counts[0] = 1
+    for r in doubled:
+        for s in range(total, r - 1, -1):
+            counts[s] += counts[s - r]
+    n_flips = 2 ** len(doubled)
+    w = int(round(2 * w_plus))
+    lower = sum(counts[: w + 1]) / n_flips
+    upper = sum(counts[w:]) / n_flips
+    return min(1.0, 2.0 * min(lower, upper))
+
+
 def wilcoxon_signed_rank(x: list[float], y: list[float]) -> dict[str, Any]:
-    """Paired Wilcoxon signed-rank test, two-sided, normal approximation.
+    """Paired Wilcoxon signed-rank test, two-sided.
 
     ``x`` and ``y`` are paired samples (x[i], y[i] the same benchmark item under
-    two conditions). Returns the W+ statistic, z, two-sided p-value, and the
-    number of non-zero pairs the test is based on. All-zero differences (the two
-    conditions tied on every item) yield p=1.0."""
+    two conditions). Returns the W+ statistic, z, two-sided p-value, the method
+    used for it ("exact" up to ``EXACT_MAX_N`` non-zero pairs, else "normal"),
+    and the number of non-zero pairs the test is based on. All-zero differences
+    (the two conditions tied on every item) yield p=1.0. The normal-approximation
+    p-value is always returned too (``p_value_normal``) for comparison."""
     diffs = [a - b for a, b in zip(x, y)]
     nonzero = [d for d in diffs if d != 0.0]
     n = len(nonzero)
@@ -97,13 +128,16 @@ def wilcoxon_signed_rank(x: list[float], y: list[float]) -> dict[str, Any]:
     num = w_plus - mean_w
     num -= math.copysign(0.5, num) if num != 0 else 0.0
     z = num / math.sqrt(var_w)
-    p = 2.0 * (1.0 - _phi(abs(z)))
-    p = max(0.0, min(1.0, p))
+    p_normal = max(0.0, min(1.0, 2.0 * (1.0 - _phi(abs(z)))))
+    exact = n <= EXACT_MAX_N
+    p = _exact_wilcoxon_p(ranks, w_plus) if exact else p_normal
     return {
         "statistic": round(w_plus, 4),
         "w_minus": round(w_minus, 4),
         "z": round(z, 4),
         "p_value": round(p, 5),
+        "p_value_normal": round(p_normal, 5),
+        "method": "exact" if exact else "normal",
         "n": n,
     }
 
@@ -133,6 +167,54 @@ def rank_biserial(x: list[float], y: list[float]) -> float | None:
     return round((w_plus - w_minus) / total, 4) if total else 0.0
 
 
+def bootstrap_ci_mean(
+    values: list[float], *, alpha: float = 0.05, iters: int = _BOOTSTRAP_ITERS
+) -> dict[str, float] | None:
+    """Percentile bootstrap 95% CI for the mean of ``values``.
+
+    A non-parametric interval appropriate for the small, bounded mutation-score
+    samples here — it makes no normality assumption. Seeded, so the interval is
+    reproducible. Returns None for fewer than 2 values (a CI is undefined)."""
+    n = len(values)
+    if n < 2:
+        return None
+    rng = random.Random(_BOOTSTRAP_SEED)
+    means = []
+    for _ in range(iters):
+        means.append(fmean(values[rng.randrange(n)] for _ in range(n)))
+    means.sort()
+    lo = means[max(0, int((alpha / 2.0) * iters))]
+    hi = means[min(iters - 1, int((1.0 - alpha / 2.0) * iters))]
+    return {"low": round(lo, 4), "high": round(hi, 4), "point": round(fmean(values), 4)}
+
+
+def bootstrap_ci_paired_delta(
+    x: list[float], y: list[float], *, alpha: float = 0.05
+) -> dict[str, float] | None:
+    """Percentile bootstrap 95% CI for the paired mean difference (x - y),
+    resampling pairs — the interval around the improvement over the baseline."""
+    diffs = [a - b for a, b in zip(x, y)]
+    return bootstrap_ci_mean(diffs, alpha=alpha)
+
+
+def holm_bonferroni(pvalues: list[float]) -> list[float]:
+    """Holm-Bonferroni step-down adjustment for a family of p-values.
+
+    Controls the family-wise error rate across the several condition-vs-baseline
+    comparisons, so a single '< 0.05' is not read off an uncorrected multiple
+    test. Returns adjusted p-values aligned to the input order."""
+    m = len(pvalues)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: pvalues[i])
+    adjusted = [0.0] * m
+    running = 0.0
+    for rank, idx in enumerate(order):
+        running = max(running, (m - rank) * pvalues[idx])
+        adjusted[idx] = min(1.0, running)
+    return adjusted
+
+
 # ---------------------------------------------------------------------------
 # Experiment-level aggregation (reads the DB)
 # ---------------------------------------------------------------------------
@@ -140,6 +222,8 @@ def rank_biserial(x: list[float], y: list[float]) -> float | None:
 # Metrics summarised per condition on the results screen.
 _SUMMARY_METRICS = [
     M.MUTATION_SCORE,
+    M.REF_LINE_COVERAGE,
+    M.REF_BRANCH_COVERAGE,
     M.COVERAGE_PCT,
     M.QUALITY_SCORE,
     M.DUPLICATE_RATE,
@@ -323,6 +407,9 @@ def aggregate_experiment(db: Session, experiment_id: int) -> dict[str, Any]:
             "n_reps": len(rep_means),
             "run_to_run_std": run_to_run_std,
             "rep_means": [round(x, 4) for x in rep_means],
+            # Bootstrap 95% CI on the mean fault-detection score across items —
+            # the interval the results screen shows around each bar.
+            "mutation_score_ci95": bootstrap_ci_mean(item_scores),
             "metrics": summary,
         })
 
@@ -377,7 +464,19 @@ def aggregate_experiment(db: Session, experiment_id: int) -> dict[str, Any]:
             "significant": wil["p_value"] < 0.05 and n_pairs > 0,
             "cohens_dz": cohens_dz(paired_cond, paired_base),
             "rank_biserial": rank_biserial(paired_cond, paired_base),
+            # Bootstrap 95% CI on the improvement over the baseline. An interval
+            # straddling 0 flags a delta indistinguishable from no effect.
+            "delta_ci95": bootstrap_ci_paired_delta(paired_cond, paired_base),
         })
+
+    # Family-wise correction across every condition-vs-baseline comparison, so a
+    # bare p < 0.05 is not read off an uncorrected multiple test. The Holm-
+    # adjusted p-value is the one the write-up should cite as significant.
+    testable = [c for c in comparisons if "p_value" in c]
+    adjusted = holm_bonferroni([c["p_value"] for c in testable])
+    for c, p_adj in zip(testable, adjusted):
+        c["p_value_holm"] = round(p_adj, 5)
+        c["significant_holm"] = p_adj < 0.05 and c.get("n_pairs", 0) > 0
 
     headline = _headline(condition_out, comparisons)
 

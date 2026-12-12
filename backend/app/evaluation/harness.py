@@ -4,8 +4,8 @@ This is the empirical heart of the thesis. A generated test suite is natural
 language, so its ``expected_result`` is a poor oracle. Instead we:
 
   1. **Materialize** the concrete input arguments the suite implies
-     (``materialize_inputs`` — one narrow, temperature-0 LLM call, with a
-     deterministic ``canonical_inputs`` fallback), then
+     (``materialize_inputs`` — one narrow, temperature-0 LLM call; a suite
+     whose inputs cannot be extracted is marked invalid, never back-filled), then
   2. run the **reference** implementation on those inputs — it is the oracle —
      and run every **mutant** (a reference with one seeded bug) on the same
      inputs, and
@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 _RUNNER = str(Path(__file__).resolve().parent / "_runner.py")
+_COV_RUNNER = str(Path(__file__).resolve().parent / "_cov_runner.py")
 
 # One call is bounded so a pathological input cannot wedge a run.
 PER_INPUT_TIMEOUT = 2.0
@@ -113,6 +114,70 @@ def _kill_group(proc: subprocess.Popen) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+
+
+def reference_coverage(
+    reference_code: str, entrypoint: str, inputs: list[list]
+) -> dict[str, Any] | None:
+    """Measure real structural coverage of the reference over ``inputs`` with
+    coverage.py, in an isolated subprocess.
+
+    Returns ``{"line_pct", "branch_pct", "n_statements", "n_branches",
+    "covered_lines", "covered_branches"}`` (percentages 0-100; ``branch_pct`` is
+    None when the reference has no branches), or ``None`` if nothing runnable or
+    the measurement failed. This is the honest structural-coverage number for the
+    thesis: how much of the correct implementation's logic the suite's harvested
+    inputs actually exercise — measured by executing them, not asserted by an
+    agent."""
+    rows = [list(x) for x in (inputs or [])][:MAX_INPUTS]
+    if not reference_code or not entrypoint or not rows:
+        return None
+
+    job = json.dumps(
+        {
+            "code": reference_code,
+            "entrypoint": entrypoint,
+            "inputs": rows,
+            "per_input_timeout": PER_INPUT_TIMEOUT,
+        }
+    )
+    wall_timeout = PER_INPUT_TIMEOUT * len(rows) + 10.0
+    # coverage.py is on the interpreter's own site-packages, so it imports under
+    # `-I` without any PYTHON* env vars (which isolated mode would ignore anyway).
+    env = {"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0"}
+
+    with tempfile.TemporaryDirectory(prefix="covsbx_") as tmp:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", _COV_RUNNER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=tmp,
+            env=env,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            out, _err = proc.communicate(input=job, timeout=wall_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.communicate()
+            return None
+
+    try:
+        payload = json.loads(out)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not payload.get("ok"):
+        return None
+    return {
+        "line_pct": payload.get("line_pct"),
+        "branch_pct": payload.get("branch_pct"),
+        "n_statements": payload.get("n_statements", 0),
+        "n_branches": payload.get("n_branches", 0),
+        "covered_lines": payload.get("covered_lines", 0),
+        "covered_branches": payload.get("covered_branches", 0),
+    }
 
 
 def _diverges(ref: dict, mut: dict) -> bool:
@@ -246,6 +311,10 @@ def score_suite(
 # Input materialization (suite -> concrete argument lists)
 # ---------------------------------------------------------------------------
 
+# Room for reasoning models (e.g. GPT-OSS), which spend part of the budget
+# thinking before they answer; a non-reasoning model simply stops early.
+MATERIALIZE_MAX_TOKENS = 4096
+
 _MATERIALIZE_SYS = (
     "You are a test-input materializer. You convert a natural-language test "
     "suite into concrete argument lists for a Python function. You do not judge "
@@ -254,17 +323,26 @@ _MATERIALIZE_SYS = (
 )
 
 
+def _example_shape(params: list[dict], arity: int) -> str:
+    """A value-free picture of the expected output shape. It must never contain
+    real inputs: the benchmark's canonical inputs are designed to kill every
+    mutant, so showing them here would hand every condition the answer."""
+    names = [p.get("name") or f"arg{i + 1}" for i, p in enumerate(params)]
+    names = names or [f"arg{i + 1}" for i in range(arity)]
+    row = ", ".join(f"<{n}>" for n in names)
+    return f"[[{row}], [{row}], ...]"
+
+
 def _materialize_prompt(
     *, signature: str, params: list[dict] | None, suite_cases: list[dict],
-    canonical_inputs: list[list],
+    arity: int,
 ) -> str:
     params = params or []
     param_lines = "\n".join(
         f"  - {p.get('name')}: {p.get('type')} — {p.get('note', '')}" for p in params
-    )
+    ) or f"  ({arity} positional argument(s); see the signature)"
     cases_json = json.dumps(suite_cases, ensure_ascii=False, indent=2)
-    example = json.dumps(canonical_inputs)
-    arity = len(params)
+    example = _example_shape(params, arity)
     return (
         f"Function under test:\n  {signature}\n\n"
         f"Positional parameters (in order):\n{param_lines}\n\n"
@@ -281,7 +359,7 @@ def _materialize_prompt(
         "Return ONLY a JSON array of arrays. Each inner array is the positional "
         f"arguments for one call, with exactly {arity} element(s) in parameter "
         "order, using JSON literals (numbers, strings, booleans).\n"
-        f"Example shape (do not just copy it): {example}\n"
+        f"Shape (placeholders, not values): {example}\n"
     )
 
 
@@ -315,36 +393,36 @@ def materialize_inputs(
     canonical_inputs: list[list],
     suite_cases: list[dict],
     model: str,
+    arity: int | None = None,
 ) -> tuple[list[list], bool]:
     """Harvest concrete argument lists from a NL suite.
 
-    One temperature-0 LLM call with a single retry; on unparseable/empty output
-    it falls back to ``canonical_inputs`` so the harness always has valid inputs.
-    Returns ``(inputs, materialized)`` where ``materialized`` is True iff the LLM
-    produced the inputs.
+    One temperature-0 LLM call with a single retry. Returns ``(inputs,
+    materialized)``; on unparseable/empty output it returns ``([], False)`` and
+    the scorer marks the cell invalid, so it is excluded from the statistics.
 
-    The inputs are harvested *only* from the suite — the canonical inputs are the
-    fallback, never merged into a real suite's set. That is deliberate and load-
-    bearing: the whole comparison rests on a richer suite (more boundary/negative
-    cases) harvesting inputs that kill more mutants than a thin one. Folding the
-    canonical inputs into every suite would erase that signal and make every
-    condition score identically."""
-    arity = len(params or [])
+    The inputs are harvested *only* from the suite. The canonical inputs are
+    used for nothing but the argument count (when neither ``arity`` nor
+    ``params`` is given): they are built to kill every mutant, so showing them
+    to the model or substituting them for a failed extraction would hand a
+    suite a score it did not earn and shrink the differences between
+    conditions."""
+    if arity is None:
+        arity = len(params or []) or (len(canonical_inputs[0]) if canonical_inputs else 0)
     prompt = _materialize_prompt(
-        signature=signature, params=params, suite_cases=suite_cases,
-        canonical_inputs=canonical_inputs,
+        signature=signature, params=params, suite_cases=suite_cases, arity=arity,
     )
 
     for _attempt in range(2):
         try:
             parsed, _resp = llm_service.complete_json(
                 prompt=prompt, model=model, system=_MATERIALIZE_SYS,
-                temperature=0.0, max_tokens=1024,
+                temperature=0.0, max_tokens=MATERIALIZE_MAX_TOKENS,
             )
-        except Exception:  # noqa: BLE001 - bad JSON / provider error -> retry then fall back
+        except Exception:  # noqa: BLE001 - bad JSON / provider error -> retry, then give up
             continue
         harvested = _coerce_inputs(parsed, arity)
         if harvested:
             return (harvested[:MAX_INPUTS], True)
 
-    return ([list(x) for x in canonical_inputs][:MAX_INPUTS], False)
+    return ([], False)

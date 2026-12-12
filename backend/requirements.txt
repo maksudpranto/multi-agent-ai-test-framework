@@ -14,3 +14,7 @@ httpx
 openpyxl
 fpdf2
 psycopg2-binary
+
+# Structural coverage measurement for the fault-detection harness (real,
+# executed line/branch coverage of the reference over harvested inputs).
+coverage>=7.6

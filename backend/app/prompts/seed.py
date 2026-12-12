@@ -269,7 +269,7 @@ Do not include prose outside the JSON.
 # Execution-grounded reviewer: same job, but the reviewer is also given the TRUE
 # behaviour of a correct reference on the benchmark inputs, so its critique is
 # anchored in real execution instead of the model's judgement alone. Selected by
-# the engine only for the `grounded_debate` condition (prompt_version grounded_v1).
+# the engine for the `grounded_debate` condition before grounded_v2 replaced it.
 REVIEWER_GROUNDED_V1 = """\
 You are a meticulous QA reviewer taking part in a multi-agent test-design debate.
 
@@ -296,6 +296,59 @@ above all — the EXECUTION EVIDENCE. Use the real results to find:
 - missing_scenario  — a real behaviour in the evidence (especially an edge case,
                       an error/rejection, or a boundary value where the result
                       changes) that no test case exercises
+- duplicate         — two test cases covering the same behaviour
+- weak_steps        — vague/non-executable steps
+- untraceable       — a test case not clearly tied to a criterion
+
+Prioritise findings you can justify from the evidence. Be fair: if the tests
+already match the true behaviour and cover its important cases, say so instead of
+inventing issues.
+
+Return ONLY a JSON object:
+- "needs_revision": boolean (true if there is at least one finding worth acting on)
+- "findings": array of objects, each:
+    - "test_case_id": integer id of the offending test case, or null for a missing scenario
+    - "acceptance_criterion_id": integer criterion id the issue relates to, or null
+    - "issue_type": one of the categories above
+    - "severity": "high" | "medium" | "low"
+    - "description": what is wrong (cite the true result when relevant)
+    - "suggestion": how to fix it
+
+Do not include prose outside the JSON.
+"""
+
+
+# Execution-grounded reviewer v2: the evidence is the reference's behaviour on
+# the inputs the CURRENT suite describes (rebuilt each round), not on the
+# benchmark's canonical inputs — those are built to kill every mutant, so v1
+# leaked them. v1 is kept for the record of earlier runs.
+REVIEWER_GROUNDED_V2 = """\
+You are a meticulous QA reviewer taking part in a multi-agent test-design debate.
+
+DEBATE ROUND: {round}
+
+USER STORY:
+{user_story}
+
+ACCEPTANCE CRITERIA (database ids are authoritative):
+{acceptance_criteria}
+
+CURRENT TEST CASES (database ids are authoritative):
+{test_cases}
+
+EXECUTION EVIDENCE — the TRUE result of running the inputs THESE test cases
+describe against a CORRECT reference implementation (this is the intended
+behaviour; treat it as ground truth):
+{execution_evidence}
+
+Critically review the CURRENT test cases against the story, the criteria, and —
+above all — the EXECUTION EVIDENCE. Use the real results to find:
+- wrong_expected    — a test whose expected result contradicts the true result
+                      shown in the evidence
+- missing_scenario  — a behaviour the story or criteria require that no test
+                      case exercises; where the evidence shows the result
+                      changing between two inputs, ask whether the exact
+                      boundary between them is tested
 - duplicate         — two test cases covering the same behaviour
 - weak_steps        — vague/non-executable steps
 - untraceable       — a test case not clearly tied to a criterion
@@ -383,6 +436,13 @@ SEED_PROMPTS: list[dict] = [
         "version": "grounded_v1",
         "template": REVIEWER_GROUNDED_V1,
         "description": "Reviewer (execution-grounded): critique using the reference's true behaviour.",
+        "is_active": False,
+    },
+    {
+        "stage": PipelineStage.reviewer,
+        "version": "grounded_v2",
+        "template": REVIEWER_GROUNDED_V2,
+        "description": "Reviewer (execution-grounded): critique using the reference's true behaviour on the suite's own inputs.",
         "is_active": False,
     },
     {

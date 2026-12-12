@@ -21,8 +21,11 @@ from app.evaluation import metrics as M
 from app.evaluation.runner import ExperimentRunner
 from app.evaluation.stats import (
     aggregate_experiment,
+    bootstrap_ci_mean,
+    bootstrap_ci_paired_delta,
     cohens_dz,
     describe,
+    holm_bonferroni,
     rank_biserial,
     wilcoxon_signed_rank,
 )
@@ -46,14 +49,41 @@ from app.workflow.engine import DefaultWorkflowEngine
 
 
 def test_wilcoxon_all_positive_small_sample():
-    """Differences [1, 2, 3]: ranks [1, 2, 3], W+=6, mean=3, var=3.5,
-    z=(6-3-0.5)/sqrt(3.5)=1.3363, p=2*(1-Phi(z))~=0.1814. Verifiable by hand."""
+    """Differences [1, 2, 3]: ranks [1, 2, 3], W+=6. Exact: W+=6 is the single
+    most extreme of 2^3 sign flips, so p = 2 * 1/8 = 0.25. Normal approximation:
+    z=(6-3-0.5)/sqrt(3.5)=1.3363, p~=0.1814. Both verifiable by hand."""
     x, y = [11, 12, 13], [10, 10, 10]  # diffs 1, 2, 3
     res = wilcoxon_signed_rank(x, y)
     assert res["statistic"] == 6.0
     assert res["n"] == 3
+    assert res["method"] == "exact"
+    assert res["p_value"] == pytest.approx(0.25)
     assert res["z"] == pytest.approx(1.3363, abs=1e-3)
-    assert res["p_value"] == pytest.approx(0.1814, abs=1e-3)
+    assert res["p_value_normal"] == pytest.approx(0.1814, abs=1e-3)
+
+
+def test_wilcoxon_exact_matches_known_table_value():
+    """n=10, no ties, W+=8 (W-=47): exact two-sided p = 2 * 25/1024 ~= 0.0488,
+    the textbook value (scipy.stats.wilcoxon gives 0.048828125)."""
+    diffs = [-1, 2, -3, -4, -5, 6, -7, -8, -9, -10]
+    res = wilcoxon_signed_rank(diffs, [0] * 10)
+    assert res["statistic"] == 8.0
+    assert res["p_value"] == pytest.approx(0.048828125, abs=1e-5)
+
+
+def test_wilcoxon_exact_handles_ties():
+    """Ten equal differences share mid-rank 5.5; all positive is 1 of 1024
+    sign patterns at the extreme, so the exact two-sided p = 2/1024."""
+    res = wilcoxon_signed_rank([0.9] * 10, [0.4] * 10)
+    assert res["method"] == "exact"
+    assert res["p_value"] == pytest.approx(2 / 1024, abs=1e-5)
+
+
+def test_wilcoxon_uses_normal_above_exact_limit():
+    x = [float(i + 1) for i in range(30)]
+    res = wilcoxon_signed_rank(x, [0.0] * 30)
+    assert res["method"] == "normal"
+    assert res["p_value"] == res["p_value_normal"]
 
 
 def test_wilcoxon_identical_samples_p_is_one():
@@ -84,6 +114,47 @@ def test_describe_basic():
     assert d["median"] == 2.5
     assert d["min"] == 1.0 and d["max"] == 4.0
     assert d["std"] == pytest.approx(math.sqrt(5.0 / 3.0), abs=1e-4)
+
+
+def test_bootstrap_ci_brackets_mean_and_is_reproducible():
+    values = [0.5, 0.75, 1.0, 0.25, 0.6, 0.9, 0.8, 0.4]
+    ci = bootstrap_ci_mean(values)
+    assert ci is not None
+    # The interval brackets the point estimate and sits within the data range.
+    assert ci["low"] <= ci["point"] <= ci["high"]
+    assert ci["low"] >= min(values) and ci["high"] <= max(values)
+    # Seeded -> identical on a re-run (reproducible CI for the write-up).
+    assert bootstrap_ci_mean(values) == ci
+
+
+def test_bootstrap_ci_needs_two_points():
+    assert bootstrap_ci_mean([0.5]) is None
+
+
+def test_bootstrap_paired_delta_positive_when_condition_beats_baseline():
+    cond = [1.0, 0.9, 1.0, 0.8, 1.0]
+    base = [0.5, 0.4, 0.6, 0.5, 0.7]
+    ci = bootstrap_ci_paired_delta(cond, base)
+    assert ci is not None
+    assert ci["low"] > 0.0  # improvement CI clears zero
+
+
+def test_holm_bonferroni_orders_and_caps():
+    # Smallest p gets the largest multiplier (m); adjusted p's stay <= 1 and
+    # preserve the input ordering position.
+    adj = holm_bonferroni([0.01, 0.04, 0.03])
+    assert adj[0] == pytest.approx(0.03, abs=1e-9)   # 0.01 * 3
+    assert all(0.0 <= p <= 1.0 for p in adj)
+    # A single comparison is unchanged (multiplier 1).
+    assert holm_bonferroni([0.02]) == [0.02]
+    assert holm_bonferroni([]) == []
+
+
+def test_holm_bonferroni_is_monotone_nondecreasing_by_rank():
+    adj = holm_bonferroni([0.001, 0.5, 0.5, 0.9])
+    ordered = sorted(adj)
+    # Step-down enforces non-decreasing adjusted p's along the sorted order.
+    assert ordered == sorted(ordered)
 
 
 # --- Runner end-to-end on the mock provider ---------------------------------
