@@ -580,6 +580,81 @@ def test_quality_detects_duplicate_titles(db):
     assert summary["duplicate_count"] >= 1
 
 
+def test_quality_failure_is_unscored_not_zero(db):
+    """A failed Quality call (e.g. a reasoning model that spends its whole token
+    budget thinking) must leave the suite unscored, never report it as 0%."""
+    engine, run, story, criteria, cfg = _run_multi_agent_through_generation(db)
+
+    def failing_responder(messages, system):
+        raise ValueError(
+            "Model returned no text: output token budget exhausted "
+            "(likely spent on reasoning). Increase max_tokens."
+        )
+
+    engine.llm = LLMService(MockProvider(responder=failing_responder))
+    summary = engine.run_quality(db, run, user_story=story.raw_text, config=cfg)
+    assert summary["failed"] is True
+    assert summary["scored"] == 0
+    assert summary["overall_score"] is None
+
+    from app.evaluation.metrics import _quality
+    from app.models import QualityReport
+    from app.pipeline.routes import _build_quality_result
+
+    reports = list(
+        db.scalars(select(QualityReport).where(QualityReport.pipeline_run_id == run.id))
+    )
+    assert reports and all(r.clarity_score is None for r in reports)
+
+    result = _build_quality_result(db, run, error=None)
+    assert result.overall_score is None and result.scored == 0
+    assert result.error and "output limit" in result.error
+    assert _quality(db, run)[0] is None
+
+
+def test_debate_failure_is_reported_not_passed(db):
+    """A failed Reviewer call must be reported as a failed debate, not shown as
+    a clean review that raised no issues."""
+    engine, run, story, criteria, cfg = _run_multi_agent_through_generation(db)
+
+    def failing_responder(messages, system):
+        raise ValueError(
+            "Model returned no text: output token budget exhausted "
+            "(likely spent on reasoning). Increase max_tokens."
+        )
+
+    engine.llm = LLMService(MockProvider(responder=failing_responder))
+    summary = engine.run_debate(
+        db, run, user_story=story.raw_text,
+        acceptance_criteria=[{"id": c.id, "text": c.text} for c in criteria],
+        config=cfg,
+    )
+    assert summary["failed"] is True and summary["failed_stage"] == "reviewer"
+    assert summary["consensus_reached"] is False
+
+    from app.pipeline.routes import _build_debate_result
+
+    result = _build_debate_result(db, run, summary={}, error=None)
+    assert result.failed is True
+    assert result.turns == []
+    assert "did not run" in result.error and "Reviewer" in result.error
+
+
+def test_debate_success_is_not_marked_failed(db):
+    engine, run, story, criteria, cfg = _run_multi_agent_through_generation(db)
+    summary = engine.run_debate(
+        db, run, user_story=story.raw_text,
+        acceptance_criteria=[{"id": c.id, "text": c.text} for c in criteria],
+        config=cfg,
+    )
+    assert summary["failed"] is False
+
+    from app.pipeline.routes import _build_debate_result
+
+    result = _build_debate_result(db, run, summary={}, error=None)
+    assert result.failed is False and result.error is None
+
+
 def test_single_llm_baseline_runs_untraceable(db):
     seed_prompts(db)
     story = _seed_story(db)

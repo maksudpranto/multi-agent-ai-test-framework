@@ -133,7 +133,19 @@ class OpenAICompatibleProvider(LLMProvider):
             ratelimit.record(self.name, response.headers)
         except Exception:
             pass  # usage stats are best-effort, never block a completion
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # Surface the provider's own reason (e.g. "model no longer
+            # available") instead of a bare "404 Not Found".
+            try:
+                detail = (response.json().get("error") or {}).get("message")
+            except Exception:
+                detail = None
+            if detail:
+                raise ValueError(
+                    f"{self.name} rejected model '{model}' "
+                    f"(HTTP {response.status_code}): {detail}"
+                )
+            response.raise_for_status()
         data = response.json()
         latency_ms = int((time.monotonic() - start) * 1000)
 

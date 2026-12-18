@@ -176,7 +176,7 @@ def _summary(pkg: dict) -> dict:
     for tc in cases:
         q = tc.get("quality")
         if q:
-            qvals += [q["clarity"], q["atomicity"], q["traceability"]]
+            qvals += [v for v in (q["clarity"], q["atomicity"], q["traceability"]) if v is not None]
     return {
         "cases": len(cases),
         "criteria": len(pkg["acceptance_criteria"]),

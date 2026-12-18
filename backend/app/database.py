@@ -15,8 +15,11 @@ def _normalize_db_url(url: str) -> str:
     DATABASE_URL just works.
     For relative SQLite URLs (e.g. sqlite:///./app.db), resolve them relative
     to the backend directory where app.db lives, regardless of the process working directory."""
-    if url.startswith("postgres://"):
-        return "postgresql://" + url[len("postgres://") :]
+    # Name the driver explicitly: SQLAlchemy 2.1 switched the default
+    # ``postgresql://`` driver to psycopg (v3), but we install psycopg2-binary.
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg2://" + url[len(prefix) :]
     if url.startswith("sqlite:///./") or url == "sqlite:///app.db":
         backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         rel_name = url.split("///")[-1].lstrip("./")

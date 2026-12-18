@@ -128,7 +128,8 @@ class QualityResult(BaseModel):
     run: PipelineRunOut
     items: list[QualityItemOut]
     total: int
-    overall_score: float
+    scored: int = 0
+    overall_score: float | None
     duplicate_count: int
     error: str | None = None
 
@@ -151,4 +152,5 @@ class DebateResult(BaseModel):
     total_findings: int
     turns: list[DebateTurnOut]
     test_cases: list[TestCaseOut]
+    failed: bool = False
     error: str | None = None

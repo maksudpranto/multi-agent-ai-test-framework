@@ -42,19 +42,9 @@ FREE_MODELS: list[dict] = [
         "label": "GPT-OSS 20B",
         "note": "Groq · instant, lightweight (reasoning)",
     },
-    # OpenRouter's ':free' catalog changes often — verify before relying on these.
-    {
-        "provider": "openrouter",
-        "model": "openai/gpt-oss-20b:free",
-        "label": "GPT-OSS 20B (OpenRouter)",
-        "note": "OpenRouter · OpenAI open model",
-    },
-    {
-        "provider": "openrouter",
-        "model": "nvidia/nemotron-nano-9b-v2:free",
-        "label": "Nemotron Nano 9B",
-        "note": "OpenRouter · fast, lightweight",
-    },
+    # OpenRouter: its ':free' models were withdrawn (Dec 2026: gpt-oss-20b:free
+    # became paid-only and nemotron-nano-9b-v2:free was removed), which made
+    # every call 404. Add a model here only after checking it answers.
     # Claude (Anthropic) — PAID. Hidden from the picker for now (the API account
     # needs prepaid credits). To re-enable, uncomment these two entries:
     # {"provider": "anthropic", "model": "claude-sonnet-4-5",
