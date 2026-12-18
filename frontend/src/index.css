@@ -5663,6 +5663,7 @@ input[type="file"]::file-selector-button:hover {
   letter-spacing: 0.01em;
 }
 .stpill.done { color: var(--green); background: rgba(22, 163, 74, 0.1); border: 1px solid rgba(22, 163, 74, 0.25); }
+.stpill.failed { color: #b45309; background: rgba(217, 119, 6, 0.1); border: 1px solid rgba(217, 119, 6, 0.3); }
 .stpill.idle {
   color: var(--text-muted);
   background: transparent;

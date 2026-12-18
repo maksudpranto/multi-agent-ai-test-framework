@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Body, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
@@ -13,6 +13,7 @@ from app.models import (
     CoverageReport,
     DebateSpeaker,
     DebateTurn,
+    ExecutionStatus,
     ExperimentMode,
     PipelineRun,
     PipelineStage,
@@ -190,6 +191,9 @@ def _build_debate_result(
     test_cases = _current_test_cases(db, run)
     if not summary:
         summary = _summary_from_turns(turns)
+    failure = _debate_failure_message(db, run, has_turns=bool(turns))
+    if error is None:
+        error = failure
     return DebateResult(
         run=run,
         rounds_used=summary.get("rounds_used", 0),
@@ -198,8 +202,37 @@ def _build_debate_result(
         total_findings=summary.get("total_findings", 0),
         turns=turns,
         test_cases=test_cases,
+        failed=failure is not None,
         error=error,
     )
+
+
+def _debate_failure_message(db: Session, run: PipelineRun, *, has_turns: bool) -> str | None:
+    """If the latest Reviewer/Consensus call of this run failed, a plain-language
+    reason; otherwise None. Read from the agent log, so it survives a reload."""
+    last = db.scalar(
+        select(AgentExecution)
+        .where(
+            AgentExecution.pipeline_run_id == run.id,
+            AgentExecution.stage.in_([PipelineStage.reviewer, PipelineStage.consensus]),
+        )
+        .order_by(AgentExecution.id.desc())
+    )
+    if last is None or last.status == ExecutionStatus.success:
+        return None
+    agent = "Reviewer" if last.stage == PipelineStage.reviewer else "Consensus agent"
+    if "token budget exhausted" in (last.error or ""):
+        reason = "the AI model used up its output limit while reasoning and returned no answer"
+    else:
+        reason = "the AI model returned no usable answer"
+    if has_turns:
+        lead = f"The debate stopped early: the {agent}'s call failed ({reason})."
+    else:
+        lead = (
+            f"The debate did not run: the {agent}'s call failed ({reason}), "
+            "so the tests were not reviewed."
+        )
+    return lead + " Re-run the debate, or switch to a non-reasoning model such as Gemini Flash-Lite."
 
 
 def _latest_run_with_test_cases(db: Session, requirement_id: int) -> PipelineRun | None:
@@ -519,10 +552,19 @@ def get_latest_review_consensus(
     user: User = Depends(get_current_user),
 ):
     requirement = _get_owned_requirement(project_id, requirement_id, user, db)
+    # A run counts once the debate was attempted: it has transcript turns, or a
+    # Reviewer call was logged (one that failed leaves no turns behind).
+    attempted = select(AgentExecution.id).where(
+        AgentExecution.pipeline_run_id == PipelineRun.id,
+        AgentExecution.stage == PipelineStage.reviewer,
+    )
+    has_turns = select(DebateTurn.id).where(DebateTurn.pipeline_run_id == PipelineRun.id)
     run = db.scalar(
         select(PipelineRun)
-        .join(DebateTurn, DebateTurn.pipeline_run_id == PipelineRun.id)
-        .where(PipelineRun.requirement_id == requirement.id)
+        .where(
+            PipelineRun.requirement_id == requirement.id,
+            or_(attempted.exists(), has_turns.exists()),
+        )
         .order_by(PipelineRun.created_at.desc(), PipelineRun.id.desc())
     )
     if run is None:
@@ -654,17 +696,47 @@ def _build_quality_result(
         for r in reports
     ]
     total = len(items)
+    # Only fully scored cases count. If the Quality call failed, cases are
+    # unscored and the overall score is None — never a misleading 0%.
     means = [
-        ((i.clarity_score or 0) + (i.atomicity_score or 0) + (i.traceability_score or 0)) / 3.0
+        (i.clarity_score + i.atomicity_score + i.traceability_score) / 3.0
         for i in items
+        if None not in (i.clarity_score, i.atomicity_score, i.traceability_score)
     ]
+    scored = len(means)
+    if error is None and total and scored == 0:
+        error = _quality_failure_message(db, run)
     return QualityResult(
         run=run,
         items=items,
         total=total,
-        overall_score=round(sum(means) / total, 3) if total else 0.0,
+        scored=scored,
+        overall_score=round(sum(means) / scored, 3) if scored else None,
         duplicate_count=sum(1 for i in items if i.duplicate_flag),
         error=error,
+    )
+
+
+def _quality_failure_message(db: Session, run: PipelineRun) -> str:
+    """Plain-language reason the Quality agent produced no scores."""
+    last = db.scalar(
+        select(AgentExecution)
+        .where(
+            AgentExecution.pipeline_run_id == run.id,
+            AgentExecution.stage == PipelineStage.quality,
+        )
+        .order_by(AgentExecution.id.desc())
+    )
+    reason = (last.error or "") if last is not None else ""
+    if "token budget exhausted" in reason:
+        return (
+            "The Quality check failed: the AI model used up its output limit "
+            "while reasoning and returned no scores. Re-run quality, or switch "
+            "to a non-reasoning model such as Gemini Flash-Lite."
+        )
+    return (
+        "The Quality check failed: the AI model returned no scores. "
+        "Re-run quality, or try another model."
     )
 
 

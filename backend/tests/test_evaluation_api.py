@@ -322,3 +322,18 @@ def test_results_requires_ownership(client):
         headers={"Authorization": f"Bearer {other}"},
     )
     assert r.status_code in (401, 404)
+
+
+def test_experiment_survives_deleted_benchmark_project(client):
+    """Deleting the 'Benchmark Suite' project deletes the benchmark's
+    requirements. Launching an experiment afterwards must restore them, not
+    crash the run with an AttributeError."""
+    info = client.post("/evaluation/benchmark/seed").json()
+    assert client.delete(f"/projects/{info['project_id']}").status_code == 204
+
+    exp_id = client.post(
+        "/evaluation/experiments", json={"name": "After delete", "scope": "quick"}
+    ).json()["id"]
+    assert client.post(f"/evaluation/experiments/{exp_id}/run", json={}).status_code in (200, 202)
+    status = client.get(f"/evaluation/experiments/{exp_id}").json()["experiment"]["status"]
+    assert status == "completed"

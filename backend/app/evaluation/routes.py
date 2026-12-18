@@ -493,6 +493,22 @@ def create_experiment(
                 detail="Seed the benchmark before creating an experiment (POST /evaluation/benchmark/seed).",
             )
 
+    # Deleting the "Benchmark Suite" project also deletes the benchmark's
+    # requirements, which leaves the programs with nothing to generate tests
+    # from. Re-seeding is idempotent, so restore them before launching.
+    if dataset.owner_id == user.id and dataset.name == "Benchmark Suite":
+        missing = db.scalar(
+            select(BenchmarkItem.id)
+            .outerjoin(Requirement, Requirement.id == BenchmarkItem.requirement_id)
+            .where(BenchmarkItem.dataset_id == dataset.id, Requirement.id.is_(None))
+            .limit(1)
+        )
+        if missing is not None:
+            from app.benchmark.seed import seed_benchmark
+
+            seed_benchmark(db, user.id)
+            db.commit()
+
     if db.scalar(
         select(BenchmarkItem.id).where(BenchmarkItem.dataset_id == dataset.id).limit(1)
     ) is None:

@@ -124,6 +124,14 @@ class ExperimentRunner:
         repetition: int,
     ) -> dict:
         requirement = item.requirement
+        if requirement is None:
+            # The benchmark's requirement was deleted (e.g. with its project).
+            # Fail loudly with a fix, instead of an AttributeError.
+            raise RuntimeError(
+                f"Benchmark program '{item.slug}' has no requirement (it was probably "
+                "deleted with the Benchmark Suite project). Click 'Seed / refresh "
+                "benchmark' on the Experiments page, then launch the experiment again."
+            )
         cfg = condition.apply(base_config)
 
         run = PipelineRun(
@@ -241,7 +249,14 @@ class ExperimentRunner:
                 break
 
         experiment.completed_at = utcnow()
-        experiment.status = RunStatus.cancelled if cancelled else RunStatus.completed
+        if cancelled:
+            experiment.status = RunStatus.cancelled
+        elif failed and not done and not skipped:
+            # Every cell failed (e.g. the chosen model is unavailable): there are
+            # no results, so don't present it as a completed study.
+            experiment.status = RunStatus.failed
+        else:
+            experiment.status = RunStatus.completed
         db.commit()
         summary = {
             "experiment_id": experiment_id,

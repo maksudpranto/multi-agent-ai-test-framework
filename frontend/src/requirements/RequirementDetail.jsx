@@ -54,7 +54,7 @@ const AGENT_LABEL = {
 
 // The orchestrator's decision trace: which agent it dispatched each step and why.
 function OrchestrationTrace({ data }) {
-  const qpct = Math.round((data.quality_score || 0) * 100);
+  const qpct = data.quality_score == null ? null : Math.round(data.quality_score * 100);
   return (
     <div className="orch">
       <div className="debate-summary">
@@ -62,7 +62,9 @@ function OrchestrationTrace({ data }) {
         <span className={`chip ${data.coverage_pct === 100 ? "chip-green" : "chip-amber"}`}>
           {data.coverage_pct}% coverage
         </span>
-        <span className="chip chip-grey">{qpct}% quality</span>
+        <span className={`chip ${qpct == null ? "chip-amber" : "chip-grey"}`}>
+          {qpct == null ? "quality not scored" : `${qpct}% quality`}
+        </span>
         <span className="chip chip-grey">{data.test_case_count} test cases</span>
       </div>
       <ol className="orch-timeline">
@@ -484,21 +486,32 @@ export default function RequirementDetail() {
   const criteria = result?.acceptance_criteria || [];
   const multiCases = generation?.test_cases || [];
   const baselineCases = baseline?.test_cases || [];
-  const qualityPct = quality ? Math.round((quality.overall_score || 0) * 100) : null;
+  // overall_score is null when the Quality agent's call failed: show that as a
+  // failure, never as 0%.
+  // debate.failed: a Reviewer/Consensus call failed, so the review is not a
+  // real "passed" result.
+  const debateFailed = !!debate?.failed;
+  const qualityFailed = !!quality && quality.overall_score == null && quality.total > 0;
+  const qualityPct =
+    quality && quality.overall_score != null ? Math.round(quality.overall_score * 100) : null;
 
   const stageDone = {
     analyze: !!(analysis || criteria.length),
     test: multiCases.length > 0,
-    review: !!debate,
+    review: !!debate && !debateFailed,
     coverage: !!coverage,
-    quality: !!quality,
+    quality: !!quality && !qualityFailed,
   };
   const stageResult = {
     analyze: criteria.length ? `${criteria.length} criteria` : "",
     test: multiCases.length ? `${multiCases.length} cases` : "",
-    review: debate ? (debate.consensus_reached ? "consensus" : `${debate.rounds_used} rounds`) : "",
+    review: debateFailed
+      ? "failed"
+      : debate
+        ? debate.consensus_reached ? "consensus" : `${debate.rounds_used} rounds`
+        : "",
     coverage: coverage ? `${coverage.coverage_pct}%` : "",
-    quality: qualityPct != null ? `${qualityPct}%` : "",
+    quality: qualityFailed ? "failed" : qualityPct != null ? `${qualityPct}%` : "",
   };
 
   return (
@@ -809,7 +822,13 @@ export default function RequirementDetail() {
           <section className="section stage">
             <StageHeader
               meta={STAGE_META.review}
-              status={<StatusPill done={stageDone.review} label={stageResult.review} />}
+              status={
+                debateFailed ? (
+                  <span className="stpill failed">! Not reviewed</span>
+                ) : (
+                  <StatusPill done={stageDone.review} label={stageResult.review} />
+                )
+              }
               action={
                 <AiRunButton
                   onClick={onReviewConsensus}
@@ -830,7 +849,7 @@ export default function RequirementDetail() {
               <p className="muted">
                 Run the debate to watch the agents critique and revise the suite.
               </p>
-            ) : (
+            ) : debateFailed && debate.turns.length === 0 ? null : (
               <DebateTranscript debate={debate} />
             )}
           </section>
@@ -873,7 +892,13 @@ export default function RequirementDetail() {
           <section className="section stage">
             <StageHeader
               meta={STAGE_META.quality}
-              status={<StatusPill done={stageDone.quality} label={qualityPct != null ? `${qualityPct}% overall` : ""} />}
+              status={
+                qualityFailed ? (
+                  <span className="stpill failed">! Not scored</span>
+                ) : (
+                  <StatusPill done={stageDone.quality} label={qualityPct != null ? `${qualityPct}% overall` : ""} />
+                )
+              }
               action={
                 <AiRunButton
                   onClick={onQuality}
@@ -894,7 +919,7 @@ export default function RequirementDetail() {
               <p className="muted">
                 Evaluate quality to score the suite and detect duplicates.
               </p>
-            ) : (
+            ) : qualityFailed ? null : (
               <QualityMatrix quality={quality} cases={multiCases} />
             )}
           </section>
@@ -1359,9 +1384,12 @@ function DebateTranscript({ debate }) {
   const rounds = [...new Set(debate.turns.map((t) => t.round))].sort((a, b) => a - b);
   const findings = debate.total_findings;
   const revisions = debate.revisions_made;
-  const clean = findings === 0;
-  const ok = clean || debate.consensus_reached;
-  const headline = clean
+  const stopped = !!debate.failed;
+  const clean = findings === 0 && !stopped;
+  const ok = !stopped && (clean || debate.consensus_reached);
+  const headline = stopped
+    ? `The debate stopped early because an AI call failed. Below is what happened before it stopped: ${findings} issue${findings === 1 ? "" : "s"} raised, ${revisions} change${revisions === 1 ? "" : "s"} made.`
+    : clean
     ? "The Reviewer checked every test case and raised no issues — the suite passed on the first look, so nothing was changed."
     : `The Reviewer flagged ${findings} issue${findings === 1 ? "" : "s"}, and the Consensus agent made ${revisions} change${revisions === 1 ? "" : "s"} in response. ${
         debate.consensus_reached
@@ -1593,7 +1621,7 @@ function QualityMatrix({ quality, cases = [] }) {
   const items = quality.items || [];
   const byId = {};
   for (const c of cases) byId[c.id] = c.title;
-  const overall = Math.round((quality.overall_score || 0) * 100);
+  const overall = Math.round((quality.overall_score ?? 0) * 100);
   const dups = quality.duplicate_count || 0;
   const good = overall >= 70;
   const bannerTone = good && dups === 0 ? "ok" : "warn";
@@ -1647,7 +1675,7 @@ function QualityMatrix({ quality, cases = [] }) {
           <span>overall quality score</span>
         </div>
         <div className="dbt">
-          <b>{quality.total}</b>
+          <b>{quality.scored ?? quality.total}</b>
           <span>test cases scored</span>
         </div>
         <div className="dbt">

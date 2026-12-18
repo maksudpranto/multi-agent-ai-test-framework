@@ -451,6 +451,9 @@ class DefaultWorkflowEngine(WorkflowEngine):
             inputs={"user_story": user_story, "test_cases": payload},
             config=config,
         )
+        # A failed call (e.g. a reasoning model that spent its whole token budget
+        # thinking) yields no scores. Those cases stay unscored (None) rather
+        # than being recorded as 0, so a failure is never shown as a 0% suite.
         scores = {}
         if result.success:
             for s in result.output.get("scores", []):
@@ -471,7 +474,9 @@ class DefaultWorkflowEngine(WorkflowEngine):
             QualityReport.pipeline_run_id == run.id
         ).delete()
 
-        clamp = lambda v: max(0.0, min(1.0, float(v or 0.0)))  # noqa: E731
+        def clamp(v):
+            return None if v is None else max(0.0, min(1.0, float(v)))
+
         case_means = []
         duplicate_count = 0
         for case in current:
@@ -481,7 +486,8 @@ class DefaultWorkflowEngine(WorkflowEngine):
             traceability = clamp(s.get("traceability"))
             duplicate = bool(s.get("duplicate")) or case.id in det_duplicate
             duplicate_count += 1 if duplicate else 0
-            case_means.append((clarity + atomicity + traceability) / 3.0)
+            if None not in (clarity, atomicity, traceability):
+                case_means.append((clarity + atomicity + traceability) / 3.0)
             db.add(
                 QualityReport(
                     pipeline_run_id=run.id,
@@ -497,9 +503,12 @@ class DefaultWorkflowEngine(WorkflowEngine):
         run.current_stage = PipelineStage.quality
         db.commit()
         total = len(current)
-        overall = round(sum(case_means) / total, 3) if total else 0.0
+        scored = len(case_means)
+        overall = round(sum(case_means) / scored, 3) if scored else None
         return {
             "total": total,
+            "scored": scored,
+            "failed": not result.success,
             "overall_score": overall,
             "duplicate_count": duplicate_count,
             "duplicate_rate": round(duplicate_count / total, 3) if total else 0.0,
@@ -643,6 +652,9 @@ class DefaultWorkflowEngine(WorkflowEngine):
         consensus_reached = False
         revisions_made = 0
         total_findings = 0
+        # Set when an agent call fails, so the caller can report "the debate
+        # stopped" instead of mistaking it for a clean review.
+        failed_stage: str | None = None
 
         grounded = bool(config.execution_grounded and oracle)
 
@@ -674,6 +686,7 @@ class DefaultWorkflowEngine(WorkflowEngine):
                 prompt_version=reviewer_version,
             )
             if not review_result.success:
+                failed_stage = "reviewer"
                 db.commit()
                 break
 
@@ -725,6 +738,7 @@ class DefaultWorkflowEngine(WorkflowEngine):
                 config=config,
             )
             if not consensus_result.success:
+                failed_stage = "consensus"
                 db.commit()
                 break
 
@@ -750,6 +764,8 @@ class DefaultWorkflowEngine(WorkflowEngine):
             "consensus_reached": consensus_reached,
             "revisions_made": revisions_made,
             "total_findings": total_findings,
+            "failed": failed_stage is not None,
+            "failed_stage": failed_stage,
         }
 
     # -- agentic orchestration: LLM planner + deterministic guardrails --------

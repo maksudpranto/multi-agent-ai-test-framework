@@ -200,11 +200,13 @@ def _quality(db: Session, run: PipelineRun) -> tuple[float | None, float | None]
     )
     if not reports:
         return None, None
+    # Unscored rows (the Quality call failed) are left out, not counted as 0.
     means = [
-        ((r.clarity_score or 0.0) + (r.atomicity_score or 0.0) + (r.traceability_score or 0.0)) / 3.0
+        (r.clarity_score + r.atomicity_score + r.traceability_score) / 3.0
         for r in reports
+        if None not in (r.clarity_score, r.atomicity_score, r.traceability_score)
     ]
-    overall = round(sum(means) / len(reports), 3)
+    overall = round(sum(means) / len(means), 3) if means else None
     dup_rate = round(sum(1 for r in reports if r.duplicate_flag) / len(reports), 3)
     return overall, dup_rate
 
