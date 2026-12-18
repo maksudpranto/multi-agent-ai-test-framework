@@ -28,9 +28,9 @@ export default function Login() {
     <div className="auth">
       <div className="auth-box">
         <div className="auth-logo">
-          <div className="mark">M</div>
+          <div className="mark">T</div>
           <div>
-            <div className="nm">MATF</div>
+            <div className="nm">TestCrew</div>
             <div className="sb">Test Framework</div>
           </div>
         </div>
